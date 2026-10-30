@@ -1,17 +1,10 @@
 # MICA
 
-MICA reduces activation memory for energy–force training in PyTorch through
-higher-order checkpointing. It provides region-level checkpoint modes,
-memory-budget planning, and an optional UMA adapter.
+MICA reduces activation memory for MLIP training that requires double backward in PyTorch through higher-order checkpointing. It provides region-level checkpoint modes and memory-budget planning.
 
 ## Installation
 
-Tested with Python 3.10 and PyTorch 2.6.0+cu124. From the repository root:
-
-```bash
-conda env create -f environment.yml
-conda activate mica
-```
+Tested with Python 3.10 and PyTorch 2.6.0. 
 
 Run the examples from this directory. UMA requires
 [additional dependencies](examples/README.md#model-and-dependencies).
@@ -46,9 +39,9 @@ Nested tensor inputs/outputs, keyword arguments and RNG replay are supported.
 | M1 | Checkpoint first-backward activations; retain the local forward graph. |
 | M2 | Checkpoint both forward and first-backward activations. |
 
-The wrapper accepts M1/M2 (`ho_only`/`full` aliases). For M0, call the original
+The wrapper accepts M1/M2 . For M0, call the original
 module; use [selective regions](mica/selective.py) for a mixed M0/M1/M2 policy.
-`higher_order_grad` is an alias for the `mica.autograd.grad` entry point.
+
 
 ## Usage example
 

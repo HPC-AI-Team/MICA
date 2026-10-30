@@ -16,14 +16,6 @@ from ._grad_demand import input_needed, requested_grad_inputs
 from ._joint_backward import capture_forward_cotangents
 
 
-# Part of predictor identity; this candidate has no user-facing schedule switch.
-_BACKWARD_EXECUTION_ID = {
-    "M1": "joint_native_matrix_frontier_v1",
-    "M2": "joint_native_matrix_frontier_v1",
-    "fallback": "connected_for_python_custom_nodes_or_higher_derivatives",
-}
-
-
 def _differentiate_first_grads(region, generation, forward_outputs,
                                first_grads, targets, seeds, *, retain_graph=None):
     """Shared M1/M2 final differentiation; only the Forward graph source differs."""

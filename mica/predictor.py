@@ -1,11 +1,10 @@
-"""Portable memory/time prediction with configuration-aware serialization."""
+"""Memory/time prediction with JSON serialization."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import json
 from math import isfinite
 from pathlib import Path
-from typing import Any
 
 from .planner import CandidateRegion
 
@@ -25,18 +24,6 @@ def _checked_columns(columns: list[str]) -> list[str]:
                 or any(not term.isidentifier() or term == "bias" for term in terms)):
             raise ValueError(f"Invalid design column: {name!r}")
     return columns
-
-
-def _metadata_copy(metadata: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(metadata, dict):
-        raise ValueError("Configuration metadata must be a JSON object")
-    try:
-        copied = json.loads(json.dumps(metadata, allow_nan=False, sort_keys=True))
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Configuration metadata must contain finite JSON values") from exc
-    if copied != metadata:
-        raise ValueError("Configuration metadata must use JSON objects, lists and scalar values")
-    return copied
 
 
 @dataclass(frozen=True)
@@ -153,27 +140,14 @@ class PredictionBundle:
     peak: QuadraticPredictor
     regions: dict[str, dict[str, QuadraticPredictor]]
     calibration_ids: list[str]
-    metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "metadata", _metadata_copy(self.metadata))
         if not self.regions or any(set(fits) != set(TARGETS) for fits in self.regions.values()):
             raise ValueError("Every predictor family must contain exactly the four mode targets")
         ids = [str(value) for value in self.calibration_ids]
         if len(set(ids)) != len(ids):
             raise ValueError("Calibration IDs must be unique")
         object.__setattr__(self, "calibration_ids", ids)
-
-    def require_metadata(self, expected: dict[str, Any]) -> None:
-        """Require exact configuration identity, rejecting missing old metadata.
-
-        The caller defines the schema: model, precision, loss, chunking, etc.
-        """
-        expected = _metadata_copy(expected)
-        if not expected or not self.metadata:
-            raise ValueError("Configuration metadata is missing; recalibrate for this configuration")
-        if self.metadata != expected:
-            raise ValueError("Predictor configuration metadata does not match the requested configuration")
 
     def predict_policy(self, features: dict[str, float], policy: dict[str, str],
                        families: dict[str, str]) -> tuple[float, float]:
@@ -205,17 +179,14 @@ class PredictionBundle:
         Path(path).write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     @classmethod
-    def load(cls, path: str | Path, *, expected_metadata: dict[str, Any] | None = None) -> PredictionBundle:
+    def load(cls, path: str | Path) -> PredictionBundle:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         if data.get("format_version", 1) != 1:
             raise ValueError("Unsupported predictor bundle format version")
-        bundle = cls(QuadraticPredictor(**data["peak"]),
-                     {family: {target: QuadraticPredictor(**fit) for target, fit in fits.items()}
-                      for family, fits in data["regions"].items()},
-                     data["calibration_ids"], data.get("metadata", {}))
-        if expected_metadata is not None:
-            bundle.require_metadata(expected_metadata)
-        return bundle
+        return cls(QuadraticPredictor(**data["peak"]),
+                   {family: {target: QuadraticPredictor(**fit) for target, fit in fits.items()}
+                    for family, fits in data["regions"].items()},
+                   data["calibration_ids"])
 
 
 def _design_options(data: dict, *, timing: bool = False) -> dict:
@@ -229,9 +200,7 @@ def _design_options(data: dict, *, timing: bool = False) -> dict:
 def fit_bundle(data: dict) -> PredictionBundle:
     """Fit calibration records using feature_names or explicit columns.
 
-    Optional time_feature_names/time_columns override the time basis. Top-level
-    metadata describes the common configuration; any per-row metadata must
-    match it. Metadata is copied into the returned bundle.
+    Optional time_feature_names/time_columns override the time basis.
 
     Each batch has id (an anonymous integer), features, peak_mb and regions.
     regions maps family names to the four TARGETS. Optional valid=False rows
@@ -243,10 +212,6 @@ def fit_bundle(data: dict) -> PredictionBundle:
         raise ValueError("Use at least two distinct anonymous integer batch IDs")
     if any(not row.get("valid", True) for row in batches):
         raise ValueError("Exclude invalid calibration batches before fitting")
-    metadata = _metadata_copy(data.get("metadata", {}))
-    for row in batches:
-        if "metadata" in row and _metadata_copy(row["metadata"]) != metadata:
-            raise ValueError("Calibration configuration metadata does not match the common configuration")
     families = set(batches[0]["regions"])
     if not families or any(set(row["regions"]) != families for row in batches):
         raise ValueError("Every calibration batch must contain the same families")
@@ -267,7 +232,7 @@ def fit_bundle(data: dict) -> PredictionBundle:
                 **(time_basis if timing else memory_basis),
                 alphas=TIME_ALPHAS if timing else (0.0,),
             )
-    return PredictionBundle(peak, regions, ids, metadata)
+    return PredictionBundle(peak, regions, ids)
 
 
 __all__ = ["QuadraticPredictor", "PredictionBundle", "quadratic_columns", "feature_row",

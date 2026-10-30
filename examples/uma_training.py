@@ -2,15 +2,14 @@
 
 Run from the repository root: python -m examples.uma_training --help.
 The provider is an importable ``module:function`` accepting a torch.device and
-returning backbone, head, optimizer, load_batch(id), train_batches(), loss_fn,
-and workload_id in a dict. Load native weights before returning the model.
+returning backbone, head, optimizer, load_batch(id), train_batches() and loss_fn
+in a dict. Load native weights before returning the model.
 No datasets, model weights, targets or graph construction are supplied here.
 """
 from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
-import hashlib
 import importlib
 import json
 from pathlib import Path
@@ -42,30 +41,6 @@ def _step(model, optimizer, batch, loss_fn):
     optimizer.step()
 
 
-def configuration(model, optimizer, workload_id):
-    if not isinstance(workload_id, str) or not workload_id.strip():
-        raise ValueError("Provide workload_id describing loss, precision and task settings")
-    device = _device(model)
-    runtime = {}
-    for name in ("checkpoint", "autograd", "_grad_demand", "_joint_backward", "selective", "calibration", "profiling"):
-        source = Path(importlib.import_module(f"mica.{name}").__file__)
-        runtime[name] = hashlib.sha256(source.read_bytes()).hexdigest()
-    from mica.checkpoint import _BACKWARD_EXECUTION_ID
-    metadata = dict(model=model.configuration_identity(), workload_id=workload_id,
-                    backward_execution=_BACKWARD_EXECUTION_ID,
-                    runtime_sha256=runtime,
-                    matmul_precision=torch.get_float32_matmul_precision(),
-                    deterministic_algorithms=torch.are_deterministic_algorithms_enabled(),
-                    optimizer=f"{type(optimizer).__module__}.{type(optimizer).__qualname__}",
-                    optimizer_groups=[{k: v for k, v in group.items() if k != "params"}
-                                      for group in optimizer.param_groups],
-                    device=torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
-                    memory_protocol="whole_step_all_m0_marginals_v1",
-                    time_protocol="paired_all_m2_family_groups_v1",
-                    optimizer_storage="warmed_optimizer_persistent_gradients_v1")
-    return json.loads(json.dumps(metadata, allow_nan=False))
-
-
 def _warmup(model, optimizer, load_batch, batch_id, loss_fn, count):
     model.set_policy(_policy(model, "M2"))
     for _ in range(count):
@@ -76,8 +51,7 @@ def _warmup(model, optimizer, load_batch, batch_id, loss_fn, count):
     optimizer.zero_grad(set_to_none=False)
 
 
-def calibrate(model, optimizer, load_batch, batch_ids, loss_fn, *, workload_id,
-              warmup=2, repeats=3):
+def calibrate(model, optimizer, load_batch, batch_ids, loss_fn, *, warmup=2, repeats=3):
     """Return portable labels and a fitted bundle; restore user training state.
 
     load_batch(id) must return a fresh, replayable batch on the model's device.
@@ -90,7 +64,7 @@ def calibrate(model, optimizer, load_batch, batch_ids, loss_fn, *, workload_id,
         raise ValueError("Provide at least two distinct integer calibration IDs")
     if _device(model).type != "cuda" or warmup < 1 or repeats < 1:
         raise ValueError("Calibration requires CUDA, warmup >= 1 and repeats >= 1")
-    metadata, original_policy = configuration(model, optimizer, workload_id), model.policy
+    original_policy = model.policy
     rows = []
     try:
         with TrainingState(model, optimizer):
@@ -134,7 +108,7 @@ def calibrate(model, optimizer, load_batch, batch_ids, loss_fn, *, workload_id,
     finally:
         model.clear_runtime_state()
         model.set_policy(original_policy)
-    records = dict(columns=list(FEATURE_COLUMNS), metadata=metadata, batches=rows)
+    records = dict(columns=list(FEATURE_COLUMNS), batches=rows)
     return records, fit_bundle(records)
 
 
@@ -149,7 +123,7 @@ def _plan(model, bundle, features, budget_mb, reserve_mb):
 
 
 def train(model, optimizer, batches, loss_fn, *, mode="M2", bundle=None,
-          workload_id, budget_mb=None, reserve_mb=5120., warmup=2):
+          budget_mb=None, reserve_mb=5120., warmup=2):
     """Yield real measurements for each update; data loading is outside timing.
 
     Budget mode consumes the first ``warmup`` batches as real all-M2 updates,
@@ -157,7 +131,6 @@ def train(model, optimizer, batches, loss_fn, *, mode="M2", bundle=None,
     applying the calibrated predictor. They are not predicted budget guarantees.
     """
     if bundle is not None:
-        bundle.require_metadata(configuration(model, optimizer, workload_id))
         if budget_mb is None or _device(model).type != "cuda" or warmup < 1:
             raise ValueError("Budget mode requires CUDA, budget_mb and warmup >= 1")
     model.train()
@@ -216,12 +189,11 @@ def main():
     trainable = {id(p) for p in model.parameters() if p.requires_grad}
     if not trainable <= optimized <= owned:
         raise ValueError("Optimizer must cover trainable model parameters and contain no foreign parameters")
-    common = dict(workload_id=user["workload_id"])
     if args.action == "calibrate":
         if not args.ids or args.output is None:
             parser.error("calibrate requires --ids and --output")
         result, bundle = calibrate(model, optimizer, user["load_batch"], args.ids, loss_fn,
-                                   **common, warmup=args.warmup, repeats=args.repeats)
+                                   warmup=args.warmup, repeats=args.repeats)
         args.predictor.parent.mkdir(parents=True, exist_ok=True)
         bundle.save(args.predictor)
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -230,7 +202,7 @@ def main():
         bundle = PredictionBundle.load(args.predictor) if args.mode == "budget" else None
         for row in train(model, optimizer, user["train_batches"](), loss_fn, mode=args.mode,
                          bundle=bundle, budget_mb=args.budget_mb, reserve_mb=args.reserve_mb,
-                         warmup=args.warmup, **common):
+                         warmup=args.warmup):
             print(json.dumps(row, allow_nan=False), flush=True)
 
 

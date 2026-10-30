@@ -13,11 +13,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-import hashlib
-from importlib.metadata import PackageNotFoundError, version
-import inspect
 import math
-from pathlib import Path
 import types
 from typing import Callable, Iterator, Mapping
 
@@ -164,16 +160,6 @@ def _edge_forward(self, x, x_edge, edge_index, wigner, wigner_inv_envelope,
             g.ac_start_idx = index
 
 
-def _source_hash(module_or_type) -> str | None:
-    path = inspect.getsourcefile(module_or_type)
-    if path is None:
-        return None
-    try:
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-    except OSError:
-        return None
-
-
 class UMAAdapter(nn.Module):
     """Install M0/M1/M2 regions on an existing, unwrapped UMA backbone.
 
@@ -241,7 +227,6 @@ class UMAAdapter(nn.Module):
         self._policy = policy
         self.__dict__["_compute_energy"] = compute_energy
         self.__dict__["_gp_initialized"] = gp_utils.initialized
-        self.__dict__["_mole_type"] = MOLE
         for child in backbone.modules():
             if type(child) is MOLE:
                 child.forward = types.MethodType(_mole_forward, child)
@@ -362,52 +347,3 @@ class UMAAdapter(nn.Module):
                 globals_.expert_mixing_coefficients = None
                 globals_.ac_start_idx = 0
                 seen.add(id(globals_))
-
-    def configuration_identity(self) -> dict:
-        """Stable architecture/implementation identity, excluding weight values."""
-        try:
-            fairchem_version = version("fairchem-core")
-        except PackageNotFoundError:
-            fairchem_version = None
-        attributes = (
-            "num_layers", "num_experts", "lmax", "mmax", "sphere_channels", "hidden_channels",
-            "cutoff", "max_neighbors", "otf_graph", "use_quaternion_wigner", "always_use_pbc",
-            "use_composition_embedding", "composition_dropout", "model_version", "mole_type",
-            "use_dataset_embedding", "grid_resolution",
-        )
-        architecture = {name: getattr(self.backbone, name, None) for name in attributes}
-        dropout = {}
-        for name, module in self.named_modules():
-            if type(module).__module__.endswith(".dropout"):
-                dropout[name] = {
-                    key: getattr(module, key) for key in ("p", "inplace", "drop_prob", "drop_graph")
-                    if hasattr(module, key)
-                }
-        upstream_root = Path(inspect.getsourcefile(self.__dict__["_mole_type"])).parent.parent
-        upstream_hash = hashlib.sha256()
-        for source in sorted(upstream_root.rglob("*.py")):
-            upstream_hash.update(str(source.relative_to(upstream_root)).encode())
-            upstream_hash.update(source.read_bytes())
-        return {
-            "adapter": "uma-v1", "torch": torch.__version__, "fairchem_version": fairchem_version,
-            "backbone_class": f"{type(self.backbone).__module__}.{type(self.backbone).__qualname__}",
-            "backbone_source_sha256": _source_hash(type(self.backbone)),
-            "mole_source_sha256": _source_hash(self.__dict__["_mole_type"]),
-            "uma_source_tree_sha256": upstream_hash.hexdigest(),
-            "head_source_sha256": _source_hash(type(self.head)),
-            "adapter_source_sha256": _source_hash(UMAAdapter),
-            "architecture": architecture, "head_reduce": self.head.reduce,
-            "backend": f"{type(self.backbone.backend).__module__}.{type(self.backbone.backend).__qualname__}",
-            "dropout": dropout,
-            "edge_chunk_size": self.edge_chunk_size, "regions": self.region_families.copy(),
-            "features": list(FEATURE_COLUMNS),
-            "module_types": {name: f"{type(value).__module__}.{type(value).__qualname__}"
-                             for name, value in self.named_modules()},
-            "parameters": {name: {"shape": list(value.shape), "dtype": str(value.dtype),
-                                  "requires_grad": value.requires_grad}
-                           for name, value in self.named_parameters()},
-            # Include nonpersistent grid/rotation tables as well as saved buffers.
-            # General UMA has no batch-dependent tensors registered as buffers.
-            "buffers": {name: {"shape": list(value.shape), "dtype": str(value.dtype)}
-                        for name, value in self.named_buffers()},
-        }

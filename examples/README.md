@@ -44,7 +44,6 @@ For the command-line example, provide an importable
 | `load_batch` | Callable `load_batch(id)` returning a fresh, reproducible batch on `device`, including labels. IDs are integer strings. |
 | `train_batches` | Callable returning a training iterable with fresh position tensors each step. |
 | `loss_fn` | Callable `loss_fn(outputs, batch)` returning a scalar loss from `energy` and/or `forces`. |
-| `workload_id` | Stable identifier for your loss, precision and task settings; change it when those change. |
 
 ## Commands
 
@@ -80,12 +79,15 @@ Calibration and budget training require CUDA. Use `--help` for options.
 Calibration uses real training steps to estimate memory savings and time costs.
 It defaults to two warmup steps and three repetitions (`--warmup`, `--repeats`),
 then restores the original training state. The GPU must have enough memory
-to run all M0. Recalibrate when the model, implementation or workload changes.
+to run all M0. Recalibrate when the model, precision, chunk size, implementation
+or training workload changes; predictor compatibility is not checked automatically.
 
 Budget training starts with M2 warmup updates outside budget planning.
 The planner then selects a fixed policy before each step and raises an error
 if no feasible plan exists. The safety reserve starts at 5120 MiB
-(`--reserve-mb`) and can increase between steps.
+(`--reserve-mb`) and can increase between steps. Memory predictions are estimates,
+not hard budget guarantees.
+
 ## Independent APIs
 
 | Module | Entry points |
