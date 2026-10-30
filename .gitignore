@@ -1,0 +1,16 @@
+third_party/
+outputs/
+/data/
+checkpoints/
+logs/
+*.log
+*.csv
+*.jsonl
+*.pt
+*.pth
+*.ckpt
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
