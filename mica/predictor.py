@@ -8,7 +8,6 @@ from pathlib import Path
 
 from .planner import CandidateRegion
 
-TIME_ALPHAS = (0.0, 1e-6, 1e-4, .001, .01, .1, 1.0, 10.0, 100.0)
 TARGETS = ("m1_saving_mb", "m2_saving_mb", "m1_cost_ms", "m2_cost_ms")
 
 
@@ -87,13 +86,15 @@ def fit_quadratic(
     feature_names: list[str] | None = None, columns: list[str] | None = None,
     alphas: tuple[float, ...] = (0.0,),
 ) -> QuadraticPredictor:
-    """Fit polynomial ridge; select alpha on calibration-only leave-one-out MAPE.
+    """Fit polynomial least squares by default, with optional explicit ridge strengths.
 
     Supply exactly one of feature_names and columns. Explicit columns are
     used as-is, including any precomputed per-item squared sums. By default,
     feature_names expands into a full quadratic basis.
-    Scaling is recomputed inside every fold. The intercept is unpenalized.
-    The CV denominator floor is 0.1 in target units, matching time calibration.
+    Unregularized fits scale columns by their L2 norms, as in the experiments.
+    Explicit ridge strengths use centered/scaled features and an unpenalized
+    intercept; multiple strengths are selected by calibration-only leave-one-out
+    MAPE with a denominator floor of 0.1 in target units.
     Raw predictions are preserved; the DP clamps negative candidate costs.
     """
     import numpy as np
@@ -109,6 +110,10 @@ def fit_quadratic(
         raise ValueError("Ridge strengths must be finite and nonnegative")
 
     def solve(inputs, labels, alpha):
+        if alpha == 0:
+            scale = np.maximum(np.linalg.norm(inputs, axis=0), 1.0)
+            beta = np.linalg.lstsq(inputs / scale, labels, rcond=None)[0]
+            return beta / scale
         center = inputs.mean(axis=0)
         center[0] = 0
         scale = inputs.std(axis=0)
@@ -198,9 +203,10 @@ def _design_options(data: dict, *, timing: bool = False) -> dict:
 
 
 def fit_bundle(data: dict) -> PredictionBundle:
-    """Fit calibration records using feature_names or explicit columns.
+    """Fit all memory/time targets with unregularized polynomial least squares.
 
-    Optional time_feature_names/time_columns override the time basis.
+    Use feature_names or explicit columns. Optional time_feature_names/time_columns
+    override the time basis. No regularization-strength search is performed.
 
     Each batch has id (an anonymous integer), features, peak_mb and regions.
     regions maps family names to the four TARGETS. Optional valid=False rows
@@ -230,7 +236,6 @@ def fit_bundle(data: dict) -> PredictionBundle:
             regions[family][target] = fit_quadratic(
                 features, [row["regions"][family][target] for row in batches],
                 **(time_basis if timing else memory_basis),
-                alphas=TIME_ALPHAS if timing else (0.0,),
             )
     return PredictionBundle(peak, regions, ids)
 

@@ -20,9 +20,9 @@ def _differentiate_first_grads(region, generation, forward_outputs,
                                first_grads, targets, seeds, *, retain_graph=None):
     """Shared M1/M2 final differentiation; only the Forward graph source differs."""
     create_graph = torch.is_grad_enabled()
-    if create_graph:
+    if create_graph or not region.joint_backward:
         values = torch.autograd.grad(first_grads, targets, grad_outputs=seeds,
-                                     create_graph=True, retain_graph=retain_graph,
+                                     create_graph=create_graph, retain_graph=retain_graph,
                                      allow_unused=True)
         return values, False
     with capture_forward_cotangents(forward_outputs, generation=generation) as deferred:
@@ -832,10 +832,14 @@ class HigherOrderCheckpointModule(nn.Module):
         module: nn.Module,
         *,
         mode: PublicCheckpointMode = "full",
+        joint_backward: bool = True,
     ) -> None:
         super().__init__()
+        if not isinstance(joint_backward, bool):
+            raise TypeError("joint_backward must be a bool")
         self.module = module
         self.mode: CheckpointMode = normalize_mode(mode)
+        self._joint_backward = joint_backward
         self.runtime_state = RegionRuntimeState()
         self._forward_generation = 0
         self._last_remat_inputs: tuple[torch.Tensor, ...] = ()
@@ -852,6 +856,11 @@ class HigherOrderCheckpointModule(nn.Module):
         self._last_input_spec: Any = None
         self._last_input_leaf_is_tensor: tuple[bool, ...] = ()
         self._last_static_input_leaves: tuple[Any, ...] = ()
+
+    @property
+    def joint_backward(self) -> bool:
+        """Construction-time choice to buffer and merge shared backward work."""
+        return self._joint_backward
 
     def _capture_call_structure(
         self,
@@ -1072,16 +1081,18 @@ def higher_order_checkpoint_module(
     module: nn.Module,
     *,
     mode: PublicCheckpointMode = "full",
+    joint_backward: bool = True,
 ) -> HigherOrderCheckpointModule:
-    return HigherOrderCheckpointModule(module, mode=mode)
+    return HigherOrderCheckpointModule(module, mode=mode, joint_backward=joint_backward)
 
 
 def double_backward_checkpoint_module(
     module: nn.Module,
     *,
     mode: PublicCheckpointMode = "M2",
+    joint_backward: bool = True,
 ) -> HigherOrderCheckpointModule:
-    return higher_order_checkpoint_module(module, mode=mode)
+    return higher_order_checkpoint_module(module, mode=mode, joint_backward=joint_backward)
 
 
 def _collect_regions_from_output_arg(output_arg: Any) -> tuple[HigherOrderCheckpointModule, ...]:

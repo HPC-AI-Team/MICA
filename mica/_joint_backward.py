@@ -67,8 +67,9 @@ def _collect_graph(flat_outputs: Sequence[torch.Tensor]):
         kind = type(node).__name__
         if kind == "AccumulateGrad":
             leaves.append(index)
-        if isinstance(node, torch.autograd.function.BackwardCFunction):
-            unsupported.append(kind)
+        # Custom Functions remain opaque nodes. Only the native matrix frontier
+        # below is deferred; Python implementation alone is not a reason to
+        # disable merging for the entire region.
         edges = tuple((indices[child], slot) if child is not None else None
                       for child, slot in node.next_functions)
         metadata = tuple((tuple(int(size) for size in item.shape), str(item.dtype), str(item.device))
@@ -80,11 +81,12 @@ def _collect_graph(flat_outputs: Sequence[torch.Tensor]):
 
 
 def inspect_forward_graph(flat_outputs: Sequence[torch.Tensor]) -> ForwardGraphInspection:
-    """Inspect without installing hooks; unsupported Python nodes allow fallback.
+    """Inspect without installing hooks, including opaque custom Functions.
 
-    Python custom Functions can reject undefined output gradients. We refuse
-    to cut graphs containing them instead of invoking an unsafe backward.
-    Native backward support is subject to the caller's model validation.
+    Operators must support double backward. A custom Function that calls
+    set_materialize_grads(False) must handle undefined (None) gradients, as
+    required by PyTorch. Exceptions propagate; we do not retry a partially
+    executed backward or silently replace an operator.
     """
     inspection, _nodes = _collect_graph(flat_outputs)
     return inspection

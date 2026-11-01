@@ -4,7 +4,10 @@ MICA reduces activation memory for MLIP training that requires double backward i
 
 ## Installation
 
-Tested with Python 3.10 and PyTorch 2.6.0. 
+```bash
+conda env create -f environment.yml
+conda activate mica
+```
 
 Run the examples from this directory. UMA requires
 [additional dependencies](examples/README.md#model-and-dependencies).
@@ -39,8 +42,13 @@ Nested tensor inputs/outputs, keyword arguments and RNG replay are supported.
 | M1 | Checkpoint first-backward activations; retain the local forward graph. |
 | M2 | Checkpoint both forward and first-backward activations. |
 
-The wrapper accepts M1/M2 . For M0, call the original
+The wrapper accepts M1/M2. For M0, call the original
 module; use [selective regions](mica/selective.py) for a mixed M0/M1/M2 policy.
+
+M1/M2 default to joint backward, which buffers gradient contributions to reduce
+repeated backward computation. Pass `joint_backward=False` when constructing a
+wrapper to avoid these buffers, trading computation for memory. This option is
+independent of M1/M2 and is fixed for the wrapper's lifetime.
 
 
 ## Usage example
@@ -49,7 +57,7 @@ The [UMA example](examples/README.md) connects calibration → predictor fitting
 planner → training. Supply your own model, prepared graph
 batches, optimizer and loss. It also supports manually selected M0/M1/M2 modes.
 
-The guide covers the fixed UMA dependency, data interface, commands and
+The guide covers the UMA dependency, data interface, commands and
 measurement protocol. Profiling, prediction and planner APIs can also be used independently.
 
 ## Usage notes

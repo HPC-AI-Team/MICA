@@ -1,0 +1,9 @@
+name: mica
+channels:
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      - torch==2.6.0
+      - numpy==2.2.6

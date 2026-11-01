@@ -31,13 +31,14 @@ class PlannerSelectableHigherOrderRegion(nn.Module):
         block_idx: int | None,
         should_checkpoint: ShouldCheckpointFn | None = None,
         checkpoint_mode: CheckpointModeFn | None = None,
+        joint_backward: bool = True,
     ) -> None:
         super().__init__()
         self.family_name = str(family_name)
         self.block_idx = block_idx
         self.should_checkpoint_fn = should_checkpoint
         self.checkpoint_mode_fn = checkpoint_mode
-        self.region = higher_order_checkpoint_module(module)
+        self.region = higher_order_checkpoint_module(module, joint_backward=joint_backward)
 
     @property
     def module(self) -> nn.Module:
@@ -68,6 +69,7 @@ def selective_higher_order_checkpoint_module(
     block_idx: int | None,
     should_checkpoint: ShouldCheckpointFn | None = None,
     checkpoint_mode: CheckpointModeFn | None = None,
+    joint_backward: bool = True,
 ) -> PlannerSelectableHigherOrderRegion:
     return PlannerSelectableHigherOrderRegion(
         module,
@@ -75,6 +77,7 @@ def selective_higher_order_checkpoint_module(
         block_idx=block_idx,
         should_checkpoint=should_checkpoint,
         checkpoint_mode=checkpoint_mode,
+        joint_backward=joint_backward,
     )
 
 

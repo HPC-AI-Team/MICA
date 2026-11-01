@@ -1,11 +1,10 @@
-"""Model-independent callbacks for protected memory and paired-time calibration."""
+"""Whole-step calibration with continuous, fixed family policies."""
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import asdict
 import copy
+from math import isfinite
 import random
-from statistics import fmean
 from typing import Callable
 
 import torch
@@ -74,92 +73,100 @@ class TrainingState:
         self.restore()
 
 
-def measure_policy_memory(
-    prepare: Callable[[dict[str, str]], None], step: Callable[[], None],
-    cleanup: Callable[[], None], *, region_families: dict[str, str],
-    repeats: int = 3, device: str | torch.device = "cuda",
-) -> dict:
-    """Measure an all-M0 step, then one changed region per complete step.
-
-    prepare(policy) restores the same weights, optimizer, gradients, batch and
-    RNG outside measurement. step() runs the actual forward, force, loss backward
-    and optimizer update; cleanup() releases graph/batch references on every exit.
-    All policies must fit on the calibration device. OOM or allocator retries
-    fail collection. No local replay or reconstructed phase peak is used.
-
-    Return the mean M0 peak and signed M0-minus-M1/M2 peak differences, averaged
-    per family. These marginal savings remain an additive approximation for
-    mixed policies, since different regions can share the whole-step peak.
-    """
-    if torch.device(device).type != "cuda":
-        raise ValueError("Whole-step memory calibration requires CUDA")
-    if not region_families or repeats < 1:
-        raise ValueError("Provide regions and repeats >= 1")
+def calibration_policies(region_families: dict[str, str]) -> dict[str, dict[str, str]]:
+    """All M0, then all regions of one family in M1/M2; others stay M0."""
+    if not region_families or any(not f.isidentifier() for f in region_families.values()):
+        raise ValueError("Provide regions with identifier-like family names")
     baseline = dict.fromkeys(region_families, "M0")
-    peaks, savings, measurements = [], defaultdict(lambda: defaultdict(list)), []
+    policies = {"M0": baseline}
+    for family in sorted(set(region_families.values())):
+        for mode in ("M1", "M2"):
+            policies[f"{family}:{mode}"] = {
+                name: mode if kind == family else "M0"
+                for name, kind in region_families.items()
+            }
+    return policies
 
-    def measure(policy, repeat, region=None, mode="M0"):
+
+def calibration_ids(batch_ids, warmup: int) -> list[str]:
+    """The ordered ID list includes the warmup prefix and measured batches."""
+    ids = [str(value) for value in batch_ids]
+    if (not isinstance(warmup, int) or warmup < 1 or len(ids) < warmup + 2
+            or len(set(ids)) != len(ids) or any(not x.isdecimal() for x in ids)):
+        raise ValueError("Provide unique integer IDs for warmup >= 1 and at least two measured batches")
+    return ids
+
+
+def measure_policy_sequence(
+    load_batch: Callable, step: Callable, cleanup: Callable[[], None],
+    features: Callable, *, batch_ids, warmup: int = 10,
+    device: str | torch.device = "cuda",
+) -> list[dict]:
+    """Run one fixed policy through warmup and continuous measured updates.
+
+    The caller sets the policy and matched initial training/RNG state once.
+    step(batch) performs the real forward, force, loss backward and optimizer
+    update, including any caller-owned clipping or scheduler. No state is reset
+    between batches. Loading/features/cleanup stay outside timing. Both peak
+    allocated memory and time come from the same step, with no empty_cache().
+    """
+    ids = calibration_ids(batch_ids, warmup)
+    if torch.device(device).type != "cuda":
+        raise ValueError("Whole-step calibration requires CUDA")
+    rows = []
+    for index, batch_id in enumerate(ids):
+        batch = None
         try:
-            prepare(policy)
-            profile = measure_step(step, device=device)
-            if not profile.valid:
-                raise RuntimeError("Allocator retries/OOM invalidate whole-step memory calibration")
-            measurements.append(dict(repeat=repeat, region=region, mode=mode, **asdict(profile)))
-            return profile.peak_memory_mb
+            batch = load_batch(batch_id)
+            values = dict(features(batch))
+            profile = measure_step(lambda: step(batch), device=device)
+            if index >= warmup:
+                if not profile.valid:
+                    raise RuntimeError("Allocator retries/OOM invalidate calibration; rerun the whole policy")
+                rows.append(dict(id=batch_id, features=values, peak_mb=profile.peak_memory_mb,
+                                 elapsed_s=profile.elapsed_s, valid=True))
         finally:
             cleanup()
-
-    for repeat in range(repeats):
-        peak = measure(baseline.copy(), repeat)
-        peaks.append(peak)
-        for name, family in region_families.items():
-            for mode in ("M1", "M2"):
-                changed = measure({**baseline, name: mode}, repeat, name, mode)
-                savings[family][f"{mode.lower()}_saving_mb"].append(peak - changed)
-    return dict(peak_mb=fmean(peaks),
-                regions={family: {key: fmean(values) for key, values in modes.items()}
-                         for family, modes in savings.items()},
-                memory_measurements=measurements)
+            del batch
+    return rows
 
 
-def measure_group_time(
-    prepare: Callable[[str], None], step: Callable[[], None], cleanup: Callable[[], None],
-    *, group_size: int = 1, repeats: int = 3, warmup: int = 1,
-    device: str | torch.device = "cuda",
-) -> dict:
-    """Change one same-family group; other regions must remain M2.
+def combine_calibration_runs(runs: dict[str, list[dict]],
+                             region_families: dict[str, str]) -> dict:
+    """Pair continuous trajectories by ordered ID/features and divide by family size.
 
-    prepare(mode) restores the same batch, RNG, weights and optimizer state,
-    and selects the group's mode. Preparation/cleanup are outside timing.
-    Use a single region by default. OOM propagates; retry-contaminated cycles
-    are excluded, and insufficient clean cycles raise instead of fabricating
-    costs. Choose any larger group only when it fits in available memory.
+    Savings = (M0 peak - family-mode peak) / count; costs =
+    (family-mode time - M0 time) / count. Negative differences are retained.
+    The caller must use identical initial states and input sequences for all runs.
     """
-    if group_size < 1 or repeats < 1 or warmup < 0:
-        raise ValueError("Invalid group size or repetition count")
-    costs = defaultdict(list)
-    peak = 0.0
-    for cycle in range(warmup + repeats + 2):
-        order = ("M0", "M1") if cycle % 2 == 0 else ("M1", "M0")
-        rows = []
-        for mode in ("M2", *order, "M2"):
-            try:
-                prepare(mode)
-                profile = measure_step(step, device=device, disable_gc=True)
-                rows.append(profile)
-                peak = max(peak, profile.peak_memory_mb)
-            finally:
-                cleanup()
-        if cycle < warmup or not all(p.valid for p in rows):
-            continue
-        left, right = rows[0], rows[-1]
-        measured = dict(zip(order, rows[1:3]))
-        zero, one = measured["M0"], measured["M1"]
-        fraction = (zero.midpoint_s - left.midpoint_s) / (right.midpoint_s - left.midpoint_s)
-        anchor_s = left.elapsed_s + fraction * (right.elapsed_s - left.elapsed_s)
-        costs["m1_cost_ms"].append((one.elapsed_s - zero.elapsed_s) * 1000 / group_size)
-        costs["m2_cost_ms"].append((anchor_s - zero.elapsed_s) * 1000 / group_size)
-        if len(costs["m1_cost_ms"]) == repeats:
-            return {**{key: fmean(values) for key, values in costs.items()},
-                    "accepted_cycles": repeats, "collector_peak_mb": peak}
-    raise RuntimeError("Insufficient allocator-retry-free timing cycles")
+    if set(runs) != set(calibration_policies(region_families)):
+        raise ValueError("Need exactly the M0 and all family M1/M2 runs")
+    base = runs["M0"]
+    ids = [row["id"] for row in base]
+    if len(ids) < 2 or len(set(ids)) != len(ids):
+        raise ValueError("Need at least two distinct measured batch IDs")
+    for name, rows in runs.items():
+        if len(rows) != len(base):
+            raise ValueError(f"Incomplete calibration run: {name}")
+        for baseline, row in zip(base, rows, strict=True):
+            if row["id"] != baseline["id"] or row["features"] != baseline["features"]:
+                raise ValueError(f"Mismatched calibration batch ID/features: {name}")
+            if (not row.get("valid", True)
+                    or any(not isfinite(float(row[k])) or row[k] < 0
+                           for k in ("peak_mb", "elapsed_s"))):
+                raise ValueError(f"Invalid calibration measurement: {name}")
+    counts = defaultdict(int)
+    for family in region_families.values():
+        counts[family] += 1
+    batches = []
+    for index, baseline in enumerate(base):
+        targets = {}
+        for family, count in counts.items():
+            targets[family] = {}
+            for mode in ("M1", "M2"):
+                row = runs[f"{family}:{mode}"][index]
+                targets[family][f"{mode.lower()}_saving_mb"] = (baseline["peak_mb"] - row["peak_mb"]) / count
+                targets[family][f"{mode.lower()}_cost_ms"] = (row["elapsed_s"] - baseline["elapsed_s"]) * 1000 / count
+        batches.append(dict(id=baseline["id"], features=baseline["features"],
+                            peak_mb=baseline["peak_mb"], regions=targets, valid=True))
+    return dict(batches=batches, region_families=dict(region_families), policy_measurements=runs)

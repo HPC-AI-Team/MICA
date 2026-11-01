@@ -173,8 +173,11 @@ class UMAAdapter(nn.Module):
     """
 
     def __init__(self, backbone: nn.Module, head: nn.Module, mode: str = "M2",
-                 region_modes: Mapping[str, str] | None = None, edge_chunk_size: int = 2048):
+                 region_modes: Mapping[str, str] | None = None, edge_chunk_size: int = 2048,
+                 *, joint_backward: bool = True):
         super().__init__()
+        if not isinstance(joint_backward, bool):
+            raise TypeError("joint_backward must be a bool")
         # Import optional fairchem only when constructing a UMA adapter.
         from fairchem.core.models.uma.nn.execution_backends import ExecutionBackend
         from fairchem.core.models.uma.nn.mole import MOLE, MOLEDGL
@@ -244,6 +247,7 @@ class UMAAdapter(nn.Module):
                 wrapper = selective_higher_order_checkpoint_module(
                     getattr(block, attribute), family_name=family, block_idx=index,
                     checkpoint_mode=self._checkpoint_mode,
+                    joint_backward=joint_backward,
                 )
                 _install_routing(wrapper)
                 setattr(block, attribute, wrapper)
